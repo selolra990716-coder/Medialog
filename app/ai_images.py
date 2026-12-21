@@ -6,7 +6,6 @@ import json
 import os
 import httpx
 from pathlib import Path
-import re
 from PIL import ImageOps
 from . import assets, db, rss
 
@@ -82,16 +81,13 @@ def store_illustration(data, name):
     return assets.store(output.getvalue(), name, 'generated')
 
 
-def bundled(text):
-    topic = 'education' if re.search(r'학폭|학교|대학|입학|교육|수능|캠퍼스|입시|교사|학생', text) else 'news'
-    if re.search(r'입학\s*취소|입학.{0,15}철회', text):
-        topic = 'admission'
-    name = f'AI 기본 삽화 · {topic}.png'
+def bundled():
+    name = '미디어로그 뉴스룸.png'
     with db.connect() as conn:
         row = conn.execute("SELECT * FROM assets WHERE name=? AND ai_kind='generated'", (name,)).fetchone()
     if row and assets.image_path(row['id']).is_file():
         return dict(row)
-    path = Path(__file__).parent / 'static' / f'{topic}.png'
+    path = Path(__file__).parent / 'static' / 'newsroom.png'
     return store_illustration(path.read_bytes(), name)
 
 
@@ -123,11 +119,11 @@ async def run(project_id, key):
                     data = await generate_image(topic, card, key)
                     asset = await asyncio.to_thread(store_illustration, data, f'AI 본문 삽화 {index+1:02d}.png')
                 except (ValueError, httpx.HTTPError, OSError):
-                    job['notice'] = 'AI 생성 실패 · 기본 삽화를 사용했습니다. API 키와 결제 상태를 확인하세요.'
-                    fallback = await asyncio.to_thread(bundled, topic)
+                    job['notice'] = 'AI 생성 실패 · 뉴스룸 삽화를 사용했습니다. API 키와 결제 상태를 확인하세요.'
+                    fallback = await asyncio.to_thread(bundled)
             elif not key and fallback is None:
-                job['notice'] = 'API 키가 없어 기본 AI 삽화를 적용했습니다. 본문별 생성은 환경설정에서 키를 등록하세요.'
-                fallback = await asyncio.to_thread(bundled, topic)
+                job['notice'] = 'API 키가 없어 뉴스룸 AI 삽화를 적용했습니다. 본문별 생성은 환경설정에서 키를 등록하세요.'
+                fallback = await asyncio.to_thread(bundled)
             attach(project_id, index, fallback or asset)
             job['completed'] += 1
         job['status'] = 'done'
