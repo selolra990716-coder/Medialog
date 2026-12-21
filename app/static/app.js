@@ -133,7 +133,7 @@ function applyCard() {
   card.line_height=$('#card-line-height').value ? Number($('#card-line-height').value) : null;
   card.layout = $('#card-layout').value || null;
   const imageId=$('#card-image').value || null;
-  if(card.image_id!==imageId) card.ai_background=false;
+  if(card.image_id!==imageId) card.ai_background=card.ai_edited=false;
   card.image_id=imageId;
   card.source_ids = [...document.querySelectorAll('[data-source]:checked')].map(input => Number(input.dataset.source));
 }
@@ -252,15 +252,15 @@ async function monitorBackgrounds(id) {
     const job=await api(`/api/projects/${id}/ai-backgrounds`);
     $('#ai-progress').textContent=job.status==='running'?`AI 배경 생성 중 · ${job.completed}장 완료`:(job.error||'');
     if(job.status==='running') backgroundTimer=setTimeout(()=>monitorBackgrounds(id),3000);
-    else if(job.status==='done') {
+    else if(job.status==='done' || (job.status==='error' && job.completed)) {
       const latest=await api(`/api/projects/${id}`);
       applyCard();
       state.project.design.image_ids=[...new Set([...state.project.design.image_ids,...latest.design.image_ids])];
-      state.project.cards.forEach((card,index)=>{card.image_id=latest.cards[index].image_id;card.ai_background=latest.cards[index].ai_background;});
+      state.project.cards.forEach((card,index)=>{card.image_id=latest.cards[index].image_id;card.ai_background=latest.cards[index].ai_background;card.ai_edited=!!latest.cards[index].ai_edited;});
       await loadAssetNames(state.project.design);renderDesigner('editor',state.project.design);
       $('#reviewed').checked=false;$('#card-image').innerHTML='<option value="">이미지 없음</option>'+state.project.design.image_ids.map(asset=>`<option value="${asset}">${escapeHTML(state.assets[asset]?.name||'배경')}</option>`).join('');
       $('#card-image').value=state.project.cards[state.card].image_id||'';refreshPreview();
-      $('#ai-progress').textContent=`AI 배경 ${job.completed}장 생성 완료`;
+      $('#ai-progress').textContent=job.error || `AI 배경 ${job.completed}장 적용 완료`;
     }
   } catch(error) {$('#ai-progress').textContent=error.message;}
 }
@@ -560,10 +560,10 @@ $('#upload-card-photo').onchange=async event=>{
   try {
     const asset=await api(`/api/assets?name=${encodeURIComponent(file.name)}`,{method:'POST',headers:{'Content-Type':file.type || 'application/octet-stream'},body:file});
     state.assets[asset.id]=asset;state.library.unshift(asset);project.design.image_ids.push(asset.id);
-    project.cards[cardIndex].image_id=asset.id;project.cards[cardIndex].ai_background=false;
+    project.cards[cardIndex].image_id=asset.id;project.cards[cardIndex].ai_background=project.cards[cardIndex].ai_edited=false;
     if(state.project===project) {markDirty();renderDesigner('editor',project.design);showCard();}
     toast('사진을 교체했습니다. 변경 저장을 눌러 적용하세요.');
   } catch(error) {toast(error.message,true);}
   finally {state.uploads--;event.target.disabled=false;event.target.value='';}
 };
-$('#clear-card-photo').onclick=()=>{applyCard();state.project.cards[state.card].image_id=null;state.project.cards[state.card].ai_background=false;markDirty();showCard();};
+$('#clear-card-photo').onclick=()=>{applyCard();state.project.cards[state.card].image_id=null;state.project.cards[state.card].ai_background=state.project.cards[state.card].ai_edited=false;markDirty();showCard();};

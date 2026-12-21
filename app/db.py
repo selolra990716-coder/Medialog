@@ -54,6 +54,9 @@ def init_db():
         );
         ''')
 
+        if 'ai_kind' not in {row['name'] for row in conn.execute('PRAGMA table_info(assets)')}:
+            conn.execute('ALTER TABLE assets ADD COLUMN ai_kind TEXT')
+
         columns = {row['name'] for row in conn.execute('PRAGMA table_info(articles)')}
         for column in ('image_url', 'image_id', 'article_text'):
             if column not in columns:

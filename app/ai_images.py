@@ -1,10 +1,11 @@
 """Optional AI illustration generation. Secrets never appear in API responses."""
 import asyncio
 import base64
+import io
 import json
 import os
 import httpx
-from . import assets, db, rss
+from . import article_text, assets, db, rss
 
 jobs = {}
 tasks = set()
@@ -47,16 +48,52 @@ async def generate_image(title, card, key):
         response = await client.post('https://api.openai.com/v1/images/generations',
             headers={'Authorization':f'Bearer {key}'},
             json={'model':'gpt-image-1','prompt':prompt,'n':1,'size':'1024x1536','quality':'low','output_format':'png'})
-        if response.status_code == 401:
-            raise ValueError('API 키가 유효하지 않습니다. 환경설정에서 확인하세요.')
-        if response.status_code in (403,429):
-            raise ValueError('이미지 생성 권한·결제 잔액·사용 한도를 확인하세요.')
-        if response.status_code >= 400:
-            raise ValueError(f'이미지 생성 서비스 오류 (HTTP {response.status_code})')
+        return decode_image(response)
+
+
+def decode_image(response):
+    if response.status_code == 401:
+        raise ValueError('API 키가 유효하지 않습니다. 환경설정에서 확인하세요.')
+    if response.status_code in (403,429):
+        raise ValueError('이미지 생성 권한·결제 잔액·사용 한도를 확인하세요.')
+    if response.status_code >= 400:
+        raise ValueError(f'이미지 생성 서비스 오류 (HTTP {response.status_code})')
+    try:
+        return base64.b64decode(response.json()['data'][0]['b64_json'],validate=True)
+    except (ValueError,KeyError,IndexError,TypeError):
+        raise ValueError('이미지 생성 응답을 읽을 수 없습니다.')
+
+
+def photo_png(content):
+    output = io.BytesIO()
+    assets.normalize(content).save(output, format='PNG')
+    return output.getvalue()
+
+
+async def article_photo(row):
+    for candidate in (row['image_url'], None):
         try:
-            return base64.b64decode(response.json()['data'][0]['b64_json'],validate=True)
-        except (ValueError,KeyError,IndexError,TypeError):
-            raise ValueError('이미지 생성 응답을 읽을 수 없습니다.')
+            url = candidate or await article_text.preview_image(row['url'])
+            if url:
+                content = await rss.fetch_image(url)
+                return await asyncio.to_thread(photo_png, content)
+        except (ValueError, OSError, httpx.HTTPError, LookupError):
+            pass
+        if not row['image_url']:
+            break
+
+
+async def edit_photo(photo, key):
+    prompt = ('Gently correct exposure, white balance and contrast of this news photograph. '
+              'Preserve the entire photograph, all identities, expressions, objects, text and watermarks. '
+              'Do not add or remove details. Use blurred padding to fit a portrait canvas without cropping.')
+    async with httpx.AsyncClient(timeout=180) as client:
+        response = await client.post('https://api.openai.com/v1/images/edits',
+            headers={'Authorization': f'Bearer {key}'},
+            files={'image': ('article.png', photo, 'image/png')},
+            data={'model': 'gpt-image-1', 'prompt': prompt, 'size': '1024x1536',
+                  'quality': 'low', 'input_fidelity': 'high'})
+    return decode_image(response)
 
 
 def start(project_id, automatic=False):
@@ -79,18 +116,42 @@ async def run(project_id, key):
         pending = [(i,card) for i,card in enumerate(project['cards']) if not card.get('image_id')]
         if len(project['design']['image_ids']) + len(pending) > 10:
             raise ValueError('첨부 이미지가 많습니다. 사용하지 않는 이미지를 해제한 뒤 생성하세요.')
+        with db.connect() as conn:
+            sources = {source['article_id']: conn.execute(
+                'SELECT url,image_url FROM articles WHERE id=?', (source['article_id'],)
+            ).fetchone() for source in project['sources']}
+        cache = {}
         for index, card in pending:
-            data = await generate_image(project['title'], card, key)
-            asset = await asyncio.to_thread(assets.store,data,f'AI 배경 {index+1:02d}.png')
+            preferred = [i for i in card['source_ids'] if i in sources]
+            candidates = list(dict.fromkeys(preferred + list(sources)))
+            asset = None
+            for source_id in candidates[:3]:
+                if source_id not in cache:
+                    row = sources[source_id]
+                    photo = await article_photo(row) if row else None
+                    cache[source_id] = None
+                    if photo:
+                        data = await edit_photo(photo, key)
+                        cache[source_id] = await asyncio.to_thread(
+                            assets.store, data, f'AI 보정 이미지 기사 {source_id}.png', 'edited')
+                asset = cache[source_id]
+                if asset:
+                    break
+            edited = bool(asset)
+            if not edited:
+                data = await generate_image(project['title'], card, key)
+                asset = await asyncio.to_thread(assets.store, data, f'AI 배경 {index+1:02d}.png', 'generated')
             with db.connect() as conn:
                 row = conn.execute('SELECT payload FROM projects WHERE id=?',(project_id,)).fetchone()
                 if not row:
                     raise ValueError('제작물이 삭제되어 생성을 중단했습니다.')
                 latest = json.loads(row['payload'])
-                latest['design']['image_ids'].append(asset['id'])
+                if asset['id'] not in latest['design']['image_ids']:
+                    latest['design']['image_ids'].append(asset['id'])
                 if not latest['cards'][index].get('image_id'):
                     latest['cards'][index]['image_id'] = asset['id']
                     latest['cards'][index]['ai_background'] = True
+                    latest['cards'][index]['ai_edited'] = edited
                 latest['reviewed'] = False
                 conn.execute('UPDATE projects SET payload=?,updated_at=? WHERE id=?',(json.dumps(latest,ensure_ascii=False),rss.utcnow(),project_id))
             jobs[project_id]['completed'] += 1

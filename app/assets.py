@@ -23,7 +23,7 @@ def metadata(asset_id):
     return dict(row)
 
 
-def store(content, filename):
+def normalize(content):
     if not content or len(content) > MAX_UPLOAD_BYTES:
         raise ValueError('이미지는 8MB 이하로 첨부하세요.')
     try:
@@ -36,6 +36,11 @@ def store(content, filename):
             normalized.thumbnail((2400, 2400))
     except (UnidentifiedImageError, OSError, Image.DecompressionBombError) as exc:
         raise ValueError('읽을 수 없는 이미지입니다. PNG·JPEG·WebP를 사용하세요.') from exc
+    return normalized
+
+
+def store(content, filename, ai_kind=None):
+    normalized = normalize(content)
     asset_id = uuid.uuid4().hex
     path = image_path(asset_id)
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -43,8 +48,8 @@ def store(content, filename):
     name = Path(filename.replace('\\', '/')).name[:120] or 'reference.png'
     try:
         with db.connect() as conn:
-            conn.execute('INSERT INTO assets(id,name,width,height,created_at) VALUES (?,?,?,?,?)',
-                         (asset_id, name, normalized.width, normalized.height, rss.utcnow()))
+            conn.execute('INSERT INTO assets(id,name,width,height,created_at,ai_kind) VALUES (?,?,?,?,?,?)',
+                         (asset_id, name, normalized.width, normalized.height, rss.utcnow(), ai_kind))
     except Exception:
         path.unlink(missing_ok=True)
         raise

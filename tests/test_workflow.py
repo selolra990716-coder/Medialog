@@ -26,6 +26,7 @@ def client(tmp_path, monkeypatch):
     monkeypatch.setenv('MEDIALOG_SCHEDULER', '0')
     monkeypatch.setenv('MEDIALOG_PRESETS', '0')
     monkeypatch.setenv('MEDIALOG_ORIGINALS', '0')
+    monkeypatch.setattr('app.article_text.fetch_page', AsyncMock(side_effect=ValueError('offline')))
     monkeypatch.setattr(rss, 'validate_public_url', AsyncMock(side_effect=lambda url: rss.canonical_url(url)))
     with TestClient(app) as instance:
         yield instance
@@ -439,6 +440,7 @@ def test_default_publisher_collection_creates_breaking_draft(client, monkeypatch
     from app.presets import install_defaults
     install_defaults()
     items = rss.parse_feed(RSS, 'https://news.example.com/rss')
+    items[0]['published_at'] = rss.utcnow()
     async def fetch(url):
         if 'khan.co.kr' in url:
             raise ValueError('테스트: 해당 언론사 일시 응답 실패')
@@ -735,3 +737,42 @@ def test_breaking_draft_does_not_auto_select_cropped_rss_photo(client,monkeypatc
     saved=client.get(f"/api/projects/{project['id']}").json()
     assert saved['cards'][1]['image_id']==asset['id']
     assert saved['cards'][0]['image_id'] is None
+
+
+def test_article_photo_edit_and_reuse(client, monkeypatch):
+    import asyncio
+    from app import ai_images, article_text
+    from app.presets import breaking_template
+    aid = seeded_article(client, monkeypatch)
+    template = breaking_template()
+    project = client.post('/api/projects', json={'article_ids': [aid],
+        'design': template.design.model_dump(),
+        'outline': [row.model_dump() for row in template.outline]}).json()
+    pid = project['id']
+    url = f'/api/projects/{pid}'
+    manual = client.post('/api/assets?name=manual.png', content=image_bytes()).json()['id']
+    project['design']['image_ids'].append(manual)
+    project['cards'][2]['image_id'] = manual
+    assert client.put(url, json=project).is_success
+    monkeypatch.setattr(article_text, 'fetch_page', AsyncMock(return_value=(
+        'https://news.example.com/a', '<meta property="og:image" content="/pic.jpg">')))
+    fetch = AsyncMock(return_value=image_bytes())
+    edit = AsyncMock(return_value=image_bytes())
+    monkeypatch.setattr(rss, 'fetch_image', fetch)
+    monkeypatch.setattr(ai_images, 'edit_photo', edit)
+    monkeypatch.setitem(ai_images.jobs, pid, {'status': 'running', 'completed': 0})
+    asyncio.run(ai_images.run(pid, 'fake'))
+    assert ai_images.jobs[pid]['status'] == 'done'
+    fetch.assert_awaited_once_with('https://news.example.com/pic.jpg')
+    edit.assert_awaited_once()
+    result = client.get(url).json()
+    first, second, third = result['cards']
+    assert first['ai_edited'] and second['ai_edited']
+    assert first['image_id'] == second['image_id'] != manual
+    assert third['image_id'] == manual and not third['ai_background']
+    assert len(result['design']['image_ids']) == 2
+    assert client.put(url, json=result).is_success
+    assert client.get(url).json()['cards'][0]['ai_edited']
+    assert render_card(result, 0)
+    third.update(image_id=first['image_id'], ai_edited=False, ai_background=False)
+    assert client.put(url, json=result).json()['cards'][2]['ai_edited']

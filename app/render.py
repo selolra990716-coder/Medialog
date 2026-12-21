@@ -196,13 +196,17 @@ def render_breaking(project, index):
             gradient_draw.line((x, 1190, x, 1280), fill=(int(15 + 215*amount), int(75*(1-amount)), int(235*(1-amount)+35*amount)))
         image.paste(gradient, (0, 0), mask)
     if card.get('ai_background'):
-        draw.text((1008, 58), 'AI 생성 이미지', anchor='rt', font=font(20), fill=ink)
+        draw.text((1008, 58), ai_label(card), anchor='rt', font=font(20), fill=ink)
     draw.text((980, 1300), f'{index+1:02d}', anchor='rt', font=font(20), fill=ink)
     if not project['reviewed']:
         draw.text((70, 1300), '검토 전 초안', font=font(20), fill=ink)
     output = io.BytesIO()
     image.save(output, format='PNG')
     return output.getvalue()
+
+def ai_label(card):
+    return 'AI 보정 이미지' if card.get('ai_edited') else 'AI 생성 이미지'
+
 
 def render_card(project, index):
     card = project['cards'][index]
@@ -251,6 +255,9 @@ def render_card(project, index):
             draw.rounded_rectangle(box, radius=18, fill=accent)
             draw.ellipse((520, 250, 920, 590), fill='#294c3b')
             draw.rectangle((200, 310, 610, 470), fill='#111820')
+        if card.get('image_id') and card.get('ai_background'):
+            draw.text((990, 570), ai_label(card), anchor='rt', font=font(22),
+                      fill='white', stroke_width=2, stroke_fill='black')
         heading_y, heading_height, body_y, body_height = 660, 155, 840, 270
         heading_size, body_size = 52, 38
     elif light:

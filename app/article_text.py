@@ -58,7 +58,7 @@ def extract_article(html):
     parser=ArticleParser();parser.feed(html);return parser.text()
 
 
-async def fetch_article(url):
+async def fetch_page(url):
     async with httpx.AsyncClient(timeout=12,follow_redirects=False,headers={'User-Agent':'Medialog/0.2 News Reader'}) as client:
         for _ in range(4):
             url=await rss.validate_public_url(url)
@@ -73,10 +73,32 @@ async def fetch_article(url):
                     content.extend(chunk)
                     if len(content)>2*1024*1024:raise ValueError('기사 크기가 제한을 초과했습니다.')
                 encoding=response.encoding or 'utf-8'
-                text=extract_article(bytes(content).decode(encoding,errors='replace'))
-                if len(text)<80:raise ValueError('공개 기사 본문을 추출하지 못했습니다.')
-                return text
+                return url, bytes(content).decode(encoding,errors='replace')
     raise ValueError('기사 리디렉션이 너무 많습니다.')
+
+
+async def fetch_article(url):
+    _, html = await fetch_page(url)
+    text = extract_article(html)
+    if len(text) < 80:
+        raise ValueError('공개 기사 본문을 추출하지 못했습니다.')
+    return text
+
+
+class PreviewImage(HTMLParser):
+    image = None
+
+    def handle_starttag(self, tag, attrs):
+        attrs = dict(attrs)
+        if tag == 'meta' and (attrs.get('property') or attrs.get('name')) in ('og:image', 'twitter:image'):
+            self.image = self.image or attrs.get('content')
+
+
+async def preview_image(url):
+    base, html = await fetch_page(url)
+    parser = PreviewImage()
+    parser.feed(html)
+    return urljoin(base, parser.image) if parser.image else None
 
 
 async def prepare(ids):

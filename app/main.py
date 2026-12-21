@@ -141,6 +141,7 @@ class Card(BaseModel):
     source_ids: list[int] = Field(max_length=20)
     role: Role = 'facts'
     ai_background: bool = False
+    ai_edited: bool = False
     layout: Layout | None = None
     image_id: str | None = Field(default=None, pattern=r'^[a-f0-9]{32}$')
 
@@ -190,7 +191,15 @@ def read_project(project_id):
     payload = json.loads(row['payload'])
     if 'design' not in payload:
         payload['design'] = Design(accent=payload['accent']).model_dump()
+    with db.connect() as conn:
+        kinds = {asset_id: conn.execute('SELECT ai_kind FROM assets WHERE id=?', (asset_id,)).fetchone()
+                 for asset_id in payload['design'].get('image_ids', [])}
     for index, card in enumerate(payload['cards']):
+        asset = kinds.get(card.get('image_id'))
+        if asset and asset['ai_kind']:
+            card.update(ai_background=True, ai_edited=asset['ai_kind'] == 'edited')
+        elif not card.get('image_id'):
+            card.update(ai_background=False, ai_edited=False)
         card.setdefault('ai_background', False)
         card.setdefault('role', 'cover' if index == 0 else 'sources' if index == len(payload['cards']) - 1 else 'facts')
         card.setdefault('layout', None)
@@ -269,21 +278,6 @@ def issues(q: str = '', days: int = 7, limit: int = 12):
     if q:
         articles = [a for a in articles if q.lower() in (a['title'] + ' ' + a['summary'] + ' ' + a['publisher']).lower()]
     return group_issues(articles)[:limit]
-
-
-async def prepare_article_images(ids):
-    with db.connect() as conn:
-        rows = [dict(row) for row in conn.execute('SELECT id,title,image_url,image_id FROM articles') if row['id'] in ids]
-    for row in rows[:3]:
-        if not row['image_url'] or row['image_id']:
-            continue
-        try:
-            content = await rss.fetch_image(row['image_url'])
-            asset = await asyncio.to_thread(assets.store, content, row['title'][:100] + '.jpg')
-            with db.connect() as conn:
-                conn.execute('UPDATE articles SET image_id=? WHERE id=?', (asset['id'],row['id']))
-        except (ValueError, OSError, httpx.HTTPError):
-            log.warning('Article image unavailable for article %s', row['id'])
 
 
 def apply_original_text(project, articles):
