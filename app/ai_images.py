@@ -81,13 +81,14 @@ def store_illustration(data, name):
     return assets.store(output.getvalue(), name, 'generated')
 
 
-def bundled():
-    name = '미디어로그 뉴스룸.png'
+def bundled(project_id):
+    black = project_id % 2 == 0
+    name = '미디어로그 뉴스룸 블랙.png' if black else '미디어로그 뉴스룸 심플.png'
     with db.connect() as conn:
         row = conn.execute("SELECT * FROM assets WHERE name=? AND ai_kind='generated'", (name,)).fetchone()
     if row and assets.image_path(row['id']).is_file():
         return dict(row)
-    path = Path(__file__).parent / 'static' / 'newsroom.png'
+    path = Path(__file__).parent / 'static' / ('newsroom-black.png' if black else 'newsroom.png')
     return store_illustration(path.read_bytes(), name)
 
 
@@ -98,7 +99,7 @@ def start(project_id, automatic=False):
     if jobs.get(project_id,{}).get('status') == 'running':
         return True
     jobs[project_id] = {'status':'running','completed':0,'error':None}
-    task=asyncio.create_task(run(project_id, settings['key']))
+    task=asyncio.create_task(run(project_id, '' if automatic else settings['key']))
     tasks.add(task);task.add_done_callback(tasks.discard)
     return True
 
@@ -120,10 +121,11 @@ async def run(project_id, key):
                     asset = await asyncio.to_thread(store_illustration, data, f'AI 본문 삽화 {index+1:02d}.png')
                 except (ValueError, httpx.HTTPError, OSError):
                     job['notice'] = 'AI 생성 실패 · 뉴스룸 삽화를 사용했습니다. API 키와 결제 상태를 확인하세요.'
-                    fallback = await asyncio.to_thread(bundled)
+                    fallback = await asyncio.to_thread(bundled, project_id)
             elif not key and fallback is None:
-                job['notice'] = 'API 키가 없어 뉴스룸 AI 삽화를 적용했습니다. 본문별 생성은 환경설정에서 키를 등록하세요.'
-                fallback = await asyncio.to_thread(bundled)
+                tone = '네이비' if project_id % 2 else '블랙'
+                job['notice'] = f'뉴스룸 {tone} 배경 적용 완료'
+                fallback = await asyncio.to_thread(bundled, project_id)
             attach(project_id, index, fallback or asset)
             job['completed'] += 1
         job['status'] = 'done'

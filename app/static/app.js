@@ -308,7 +308,7 @@ async function monitorBackgrounds(id) {
   if(state.project?.id!==id || state.view!=='editor') return;
   try {
     const job=await api(`/api/projects/${id}/ai-backgrounds`);
-    $('#ai-progress').textContent=job.status==='running'?`본문 기반 AI 삽화 생성 · ${job.completed}장 적용`:(job.error||'');
+    $('#ai-progress').textContent=job.status==='running'?`배경 적용 · ${job.completed}장 적용`:(job.error||'');
     if(state.project?.id!==id || state.view!=='editor') return;
     if(job.status==='running') {
       if(job.completed) refreshPreview();

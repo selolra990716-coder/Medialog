@@ -857,3 +857,24 @@ def test_long_headline_and_large_type_still_render(client, monkeypatch):
         response = client.post('/api/preview/0', json=project)
         assert response.is_success
         assert Image.open(io.BytesIO(response.content)).size == (1080,1350)
+
+
+def test_newsroom_rotation(client, monkeypatch):
+    import asyncio
+    from app import ai_images, assets
+    from app.presets import install_defaults
+    aid = seeded_article(client, monkeypatch)
+    install_defaults()
+    ids = []
+    for _ in range(3):
+        pid = client.post('/api/projects', json={'article_ids':[aid]}).json()['id']
+        ai_images.jobs[pid] = {'status':'running','completed':0}
+        asyncio.run(ai_images.run(pid, ''))
+        url = f'/api/projects/{pid}'
+        cards = client.get(url).json()['cards']
+        assert len({c['image_id'] for c in cards}) == 1
+        asset = assets.metadata(cards[0]['image_id'])
+        assert (asset['width'], asset['height']) == (1080, 1350)
+        assert ('블랙' in asset['name']) == (pid % 2 == 0)
+        ids.append(asset['id'])
+    assert ids[0] == ids[2] != ids[1]
