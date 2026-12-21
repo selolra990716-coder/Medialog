@@ -94,7 +94,14 @@ async function loadFeeds() {
 async function loadProjects() {
   const projects = await api('/api/projects');
   $('#project-list').innerHTML = projects.length ? projects.map(project => `<article class="issue-card"><div class="card-meta"><span class="badge ${project.reviewed ? '' : 'warn'}">${project.reviewed ? '검토 완료' : '작성 중'}</span><span>${project.card_count}장의 카드</span></div><h3>${escapeHTML(project.title)}</h3><p>최근 저장: ${escapeHTML(formatDate(project.updated_at))}</p><div class="card-bottom"><button class="text-button" data-delete-project="${project.id}">삭제</button><button class="text-button" data-open="${project.id}">편집하기 ↗</button></div></article>`).join('') : empty('아직 제작한 카드뉴스가 없습니다', '이슈 탐색에서 이야기를 선택하고 초안을 만들어 보세요.');
-  document.querySelectorAll('[data-open]').forEach(button => button.onclick = () => busy(button, async () => openEditor(await api(`/api/projects/${button.dataset.open}`))));
+  document.querySelectorAll('[data-open]').forEach(button => button.onclick = () => busy(button, async () => {
+    const path='/api/projects/'+button.dataset.open;
+    const project=await api(path);
+    if(!project.reviewed && !project.cards.some(card=>card.image_id)){
+      await api(path+'/ai-backgrounds?automatic=true',{method:'POST'}).catch(error=>toast(error.message,true));
+    }
+    await openEditor(project);
+  }));
   document.querySelectorAll('[data-delete-project]').forEach(button => button.onclick = () => busy(button, async () => {
     if (!confirm('이 카드뉴스 프로젝트를 삭제할까요?')) return;
     await api(`/api/projects/${button.dataset.deleteProject}`, {method:'DELETE'});
@@ -109,7 +116,7 @@ async function openEditor(project) {
   state.card = 0;
   state.dirty = false;
   $('#project-title').value = project.title;
-  $('#photo-query').value=project.title;$('#photo-list').replaceChildren();$('#photo-message').textContent='';
+  $('#photo-message').textContent='';
   $('#caption').value = project.caption;
   $('#accent').value = project.accent;
   $('#reviewed').checked = project.reviewed;
@@ -183,24 +190,27 @@ function refreshPreview() {
   $('#download-photo').classList.toggle('hidden',!imageId);
   $('#download-photo').href=imageId ? `/api/assets/${imageId}.png` : '';
   $('#preview').classList.toggle('movable',($('#card-layout').value||state.project.design.layout)==='breaking');
-  if(!state.dirty) {
-    $('#preview').src = `/api/projects/${state.project.id}/cards/${state.card}.png?v=${Date.now()}`;
-    return;
-  }
+  const saved=!state.dirty;
+  const target=`/api/projects/${state.project.id}/cards/${state.card}.png?v=${Date.now()}`;
   previewTimer=setTimeout(async()=>{
     try {
-      const response=await fetch('/api/preview/'+state.card,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(editorPayload())});
+      const response=saved?await fetch(target):await fetch('/api/preview/'+state.card,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(editorPayload())});
       if(!response.ok) {
         const detail=(await response.json()).detail;
         throw new Error(typeof detail==='string'?detail:'문구와 글자 크기, 위치 범위를 확인하세요.');
       }
       const blob=await response.blob();
       if(version!==previewVersion)return;
+      const candidate=new Image();
+      const url=URL.createObjectURL(blob);
+      candidate.src=url;
+      try {await candidate.decode();} catch {URL.revokeObjectURL(url);throw new Error('PNG를 표시할 수 없습니다.');}
+      if(version!==previewVersion){URL.revokeObjectURL(url);return;}
       if(previewUrl)URL.revokeObjectURL(previewUrl);
-      $('#preview').src=previewUrl=URL.createObjectURL(blob);
-      $('#preview-state').textContent='편집 미리보기 · 변경 저장을 눌러주세요.';
+      $('#preview').src=previewUrl=url;
+      $('#preview-state').textContent=saved?'1080 × 1350 · 저장된 카드':'편집 미리보기 · 변경 저장을 눌러주세요.';
     } catch(error){if(version===previewVersion)$('#preview-state').textContent=error.message;}
-  },220);
+  },saved?0:220);
 }
 async function saveProject() {
   if (state.uploads) throw new Error('이미지 첨부가 끝난 뒤 저장해 주세요.');
@@ -298,7 +308,7 @@ async function monitorBackgrounds(id) {
   if(state.project?.id!==id || state.view!=='editor') return;
   try {
     const job=await api(`/api/projects/${id}/ai-backgrounds`);
-    $('#ai-progress').textContent=job.status==='running'?`기사 사진 불러오기 · ${job.completed}장 적용`:(job.error||'');
+    $('#ai-progress').textContent=job.status==='running'?`본문 기반 AI 삽화 생성 · ${job.completed}장 적용`:(job.error||'');
     if(state.project?.id!==id || state.view!=='editor') return;
     if(job.status==='running') {
       if(job.completed) refreshPreview();
@@ -658,54 +668,4 @@ $('#draw-photo').onclick=()=>busy($('#draw-photo'),async()=>{
   try {
     await chooseBackground(index=>api('/api/illustration/'+index,{method:'POST',body:JSON.stringify(editorPayload())}));
   } finally {$('#photo-message').textContent='';}
-});
-async function searchPhotoBlob(url){
-  const response=await fetch(url,{signal:AbortSignal.timeout(15000)});
-  if(!response.ok)throw new Error('사진을 받을 수 없습니다. 다른 사진을 선택하세요.');
-  return response.blob();
-}
-$('#find-photo').onclick=()=>busy($('#find-photo'),async()=>{
-  const query=$('#photo-query').value.trim();
-  if(!query)throw new Error('제목이나 검색어를 입력하세요.');
-  const message=$('#photo-message'),list=$('#photo-list');
-  list.replaceChildren();message.textContent='위키미디어 공용에서 사진을 찾는 중입니다.';
-  try {
-    const params=new URLSearchParams({origin:'*',action:'query',format:'json',generator:'search',
-      gsrnamespace:'6',gsrsearch:query+' filetype:bitmap',gsrlimit:'8',prop:'imageinfo',iiprop:'url',iiurlwidth:'1280'});
-    async function findImages(){
-      const response=await fetch('https://commons.wikimedia.org/w/api.php?'+params,{signal:AbortSignal.timeout(15000)});
-      if(!response.ok)throw new Error();
-      const data=await response.json();
-      if(data.error)throw new Error();
-      return data;
-    }
-    let data=await findImages();
-    if(!data.query?.pages && query.includes(' ')){
-      const terms=query.match(/[가-힣a-zA-Z0-9]{2,}/g)||[];
-      params.set('gsrsearch',terms.slice(0,2).join(' ')+' filetype:bitmap');
-      if(terms.length)data=await findImages();
-    }
-    if(query!==$('#photo-query').value.trim())return;
-    for(const page of Object.values(data.query?.pages||{})){
-      const info=page.imageinfo?.[0],url=info?.thumburl||info?.url;
-      if(!url?.startsWith('https://upload.wikimedia.org/')||!info.descriptionurl?.startsWith('https://commons.wikimedia.org/'))continue;
-      const tile=document.createElement('div'),img=document.createElement('img'),source=document.createElement('a');
-      img.src=url;img.alt=page.title;img.loading='lazy';
-      source.href=info.descriptionurl;source.target='_blank';source.rel='noopener';source.textContent='출처·이용 조건';
-      const use=document.createElement('button'),download=document.createElement('button');
-      use.type=download.type='button';use.className=download.className='secondary';
-      use.textContent='적용';download.textContent='다운로드';
-      use.onclick=()=>busy(use,()=>chooseBackground(async()=>{
-        const blob=await searchPhotoBlob(url);
-        return api('/api/assets?name='+encodeURIComponent(page.title),{method:'POST',headers:{'Content-Type':blob.type},body:blob});
-      }));
-      download.onclick=()=>busy(download,async()=>{
-        const link=document.createElement('a');
-        link.href=URL.createObjectURL(await searchPhotoBlob(url));link.download=page.title.slice(5);
-        link.click();setTimeout(()=>URL.revokeObjectURL(link.href),30000);
-      });
-      tile.append(img,source,use,download);list.append(tile);
-    }
-    message.textContent=list.children.length?'자료 사진입니다. 기사와의 관련성 및 이용 조건을 확인하세요.':'검색 결과가 없습니다. 핵심 단어로 줄여 검색하거나 AI로 그리기를 선택하세요.';
-  } catch {message.textContent='위키미디어 검색에 연결하지 못했습니다. 사진 업로드 또는 AI로 그리기를 이용하세요.';}
 });

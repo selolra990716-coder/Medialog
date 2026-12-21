@@ -21,14 +21,19 @@ ATOM = b'''<feed xmlns="http://www.w3.org/2005/Atom"><entry><title>Atom story</t
 
 
 @pytest.fixture
-def client(tmp_path, monkeypatch):
+def client(tmp_path, monkeypatch, request):
     monkeypatch.setenv('MEDIALOG_DB', str(tmp_path / 'test.sqlite3'))
     monkeypatch.setenv('MEDIALOG_SCHEDULER', '0')
     monkeypatch.setenv('MEDIALOG_PRESETS', '0')
     monkeypatch.setenv('MEDIALOG_ORIGINALS', '0')
     monkeypatch.setattr('app.article_text.fetch_page', AsyncMock(side_effect=ValueError('offline')))
     monkeypatch.setattr(rss, 'validate_public_url', AsyncMock(side_effect=lambda url: rss.canonical_url(url)))
+    monkeypatch.delenv('OPENAI_API_KEY', raising=False)
     with TestClient(app) as instance:
+        from app import ai_images
+        ai_images.jobs.clear()
+        if request.function.__name__ != 'test_auto_background_default_and_opt_out':
+            ai_images.save_config('', False)
         yield instance
 
 
@@ -585,8 +590,11 @@ def test_rss_image_discovery_and_failed_ai_does_not_corrupt_project(client,monke
     monkeypatch.setattr(ai_images,'generate_image',fail)
     ai_images.jobs[project['id']]={'status':'running','completed':0,'error':None}
     asyncio.run(ai_images.run(project['id'],'fake'))
-    assert ai_images.jobs[project['id']]['status']=='error'
-    assert client.get(f"/api/projects/{project['id']}").json()['cards']==project['cards']
+    assert ai_images.jobs[project['id']]['status']=='done'
+    assert '생성 실패' in ai_images.jobs[project['id']]['notice']
+    cards = client.get(f"/api/projects/{project['id']}").json()['cards']
+    assert all(card['image_id'] and card['ai_background'] for card in cards)
+    assert [card['body'] for card in cards] == [card['body'] for card in project['cards']]
     ai_images.jobs.clear()
 
 
@@ -741,7 +749,7 @@ def test_breaking_draft_does_not_auto_select_cropped_rss_photo(client,monkeypatc
     assert saved['cards'][0]['image_id'] is None
 
 
-def test_article_photo_edit_and_reuse(client, monkeypatch):
+def test_generate_from_body_and_keep_manual(client, monkeypatch):
     import asyncio
     from app import ai_images, article_text
     from app.presets import breaking_template
@@ -756,28 +764,23 @@ def test_article_photo_edit_and_reuse(client, monkeypatch):
     project['design']['image_ids'].append(manual)
     project['cards'][2]['image_id'] = manual
     assert client.put(url, json=project).is_success
-    monkeypatch.setattr(article_text, 'fetch_page', AsyncMock(return_value=(
-        'https://news.example.com/a', '<meta property="og:image" content="/pic.jpg">')))
-    fetch = AsyncMock(return_value=image_bytes())
-    edit = AsyncMock(return_value=image_bytes())
+    fetch = AsyncMock(side_effect=AssertionError('must not download photos'))
+    generate = AsyncMock(return_value=image_bytes())
     monkeypatch.setattr(rss, 'fetch_image', fetch)
-    monkeypatch.setattr(ai_images, 'edit_photo', edit)
-    monkeypatch.setitem(ai_images.jobs, pid, {'status': 'running', 'completed': 0})
+    monkeypatch.setattr(ai_images, 'generate_image', generate)
+    monkeypatch.setitem(ai_images.jobs, pid, {'status':'running', 'completed':0})
     asyncio.run(ai_images.run(pid, 'fake'))
     assert ai_images.jobs[pid]['status'] == 'done'
-    fetch.assert_awaited_once_with('https://news.example.com/pic.jpg')
-    edit.assert_awaited_once()
-    result = client.get(url).json()
-    first, second, third = result['cards']
-    assert first['ai_edited'] and second['ai_edited']
-    assert first['image_id'] == second['image_id'] != manual
+    fetch.assert_not_awaited()
+    assert generate.await_count == 2
+    assert project['cards'][1]['body'] in generate.await_args_list[0].args[0]
+    first, second, third = client.get(url).json()['cards']
+    assert first['ai_background'] and second['ai_background'] and not first['ai_edited']
+    assert first['image_id'] != second['image_id']
     assert third['image_id'] == manual and not third['ai_background']
-    assert len(result['design']['image_ids']) == 2
-    assert client.put(url, json=result).is_success
-    assert client.get(url).json()['cards'][0]['ai_edited']
-    assert render_card(result, 0)
-    third.update(image_id=first['image_id'], ai_edited=False, ai_background=False)
-    assert client.put(url, json=result).json()['cards'][2]['ai_edited']
+    for card in [first, second]:
+        content = client.get(f"/api/assets/{card['image_id']}.png").content
+        assert Image.open(io.BytesIO(content)).size == (1080,1350)
 
 
 def test_auto_background_default_and_opt_out(client, monkeypatch):
@@ -792,23 +795,8 @@ def test_auto_background_default_and_opt_out(client, monkeypatch):
     assert not ai_images.start(1, automatic=True)
 
 
-def test_photo_edit_requests_watermark_cleanup(monkeypatch):
-    import asyncio
-    import base64
-    import httpx
-    from app import ai_images
-    photo = image_bytes()
-    response = httpx.Response(200, json={'data': [{'b64_json': base64.b64encode(photo).decode()}]})
-    post = AsyncMock(return_value=response)
-    monkeypatch.setattr(httpx.AsyncClient, 'post', post)
-    assert asyncio.run(ai_images.edit_photo(photo, 'fake')) == photo
-    prompt = post.await_args.kwargs['data']['prompt']
-    assert 'Remove only clearly overlaid watermarks' in prompt
-    assert 'in-scene text' in prompt
-
-
 @pytest.mark.parametrize('key', ['', 'invalid-key'])
-def test_reopen_empty_issue_renders_original_without_ai(client, monkeypatch, key):
+def test_reopen_empty_issue_renders_bundled_ai(client, monkeypatch, key):
     import time
     from app import ai_images, article_text
     from app.presets import install_defaults
@@ -821,17 +809,17 @@ def test_reopen_empty_issue_renders_original_without_ai(client, monkeypatch, key
     ai_images.save_config(key, True)
     monkeypatch.setattr(article_text, 'preview_image', AsyncMock(return_value='https://news.example.com/photo.jpg'))
     monkeypatch.setattr(rss, 'fetch_image', AsyncMock(return_value=image_bytes()))
-    monkeypatch.setattr(ai_images, 'edit_photo', AsyncMock(side_effect=ValueError('failed')))
+    monkeypatch.setattr(ai_images, 'generate_image', AsyncMock(side_effect=ValueError('failed')))
     url = f"/api/projects/{project['id']}"
     before = client.get(url+'/cards/0.png').content
     assert client.post('/api/issues/open', json={'article_ids':[aid]}).json()['id'] == project['id']
-    for _ in range(100):
+    for _ in range(250):
         job = client.get(url+'/ai-backgrounds').json()
         if job['status'] != 'running':
             break
         time.sleep(.02)
     assert job['status'] == 'done' and job['completed'] == 3
-    assert all(c['image_id'] and not c['ai_background'] for c in client.get(url).json()['cards'])
+    assert all(c['image_id'] and c['ai_background'] for c in client.get(url).json()['cards'])
     after = client.get(url+'/cards/0.png').content
     assert Image.open(io.BytesIO(before)).getpixel((10,10)) != Image.open(io.BytesIO(after)).getpixel((10,10))
 
@@ -856,3 +844,16 @@ def test_unsaved_preview_and_illustration(client, monkeypatch):
     assert asset['ai_kind'] == 'generated'
     assert client.put(url,json=draft).is_success
     assert client.get(url+'/cards/0.png').content == moved.content
+
+
+def test_long_headline_and_large_type_still_render(client, monkeypatch):
+    from app.presets import install_defaults
+    aid = seeded_article(client, monkeypatch)
+    install_defaults()
+    project = client.post('/api/issues/open', json={'article_ids':[aid]}).json()
+    for size in [None, 150]:
+        project['cards'][0].update(body='학폭 가해자 시간끌기 안 통한다 대학 입학 취소 추진 ' * 4,
+                                   font_size=size, text_top=950)
+        response = client.post('/api/preview/0', json=project)
+        assert response.is_success
+        assert Image.open(io.BytesIO(response.content)).size == (1080,1350)

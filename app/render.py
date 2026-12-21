@@ -84,7 +84,12 @@ def fit_cover(text, draw):
         lines = wrap(text, draw, face, 930)
         if len(lines) <= 3:
             return face, lines, int(size * 1.38)
-    raise ValueError('표지 제목은 세 줄 이내로 짧게 작성해 주세요.')
+    for size in range(86, 17, -2):
+        face = bold_font(size)
+        lines = wrap(text, draw, face, 930)
+        if len(lines)*int(size*1.38) <= 740:
+            return face, lines, int(size*1.38)
+    raise ValueError('표지에 줄바꿈이 너무 많습니다.')
 
 
 def centered_title_origin(draw, text, face, top):
@@ -163,8 +168,17 @@ def render_breaking(project, index):
     if card.get('line_height'):
         spacing = int(face.size * card['line_height'])
     y = card.get('text_top') if card.get('text_top') is not None else (320 if cover else 240)
-    if y + sum(len(lines)*spacing for lines in blocks) + gap*(len(blocks)-1) > 1080:
-        raise ValueError('텍스트가 로고 영역을 넘습니다. 크기·위치·문구를 조정하세요.')
+    height = sum(len(lines)*spacing for lines in blocks) + gap*(len(blocks)-1)
+    while height > 1000 and face.size > 16:
+        size = face.size - 2
+        face = font(size) if card.get('font_style') == 'regular' else bold_font(size)
+        blocks = [wrap(paragraph, draw, face, 930 if cover else 880) for paragraph in paragraphs]
+        spacing = int(size * (card.get('line_height') or (1.38 if cover else 1.65)))
+        gap = 0 if cover else int(size*.65)
+        height = sum(len(lines)*spacing for lines in blocks) + gap*(len(blocks)-1)
+    if height > 1000:
+        raise ValueError('문구의 줄바꿈을 줄여 주세요.')
+    y = min(y, 1080-height)
     for lines in blocks:
         for line in lines:
             alignment = card.get('text_align') or ('center' if cover else 'left')

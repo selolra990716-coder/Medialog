@@ -451,10 +451,13 @@ def save_ai_settings(payload: AIConfigInput):
 
 
 @app.post('/api/projects/{project_id}/ai-backgrounds')
-async def generate_backgrounds(project_id: int):
+async def generate_backgrounds(project_id: int, automatic: bool = False):
     ensure_editable(project_id)
-    read_project(project_id)
-    ai_images.start(project_id)
+    project = read_project(project_id)
+    if automatic and (project['reviewed'] or any(c['image_id'] for c in project['cards'])):
+        return {'status':'idle'}
+    if not ai_images.start(project_id, automatic=automatic):
+        return {'status':'idle'}
     return {'status':'running'}
 
 
@@ -662,7 +665,7 @@ async def illustration(index: int, payload: Project):
     if not key:
         raise HTTPException(422, 'AI 그림 생성에는 환경설정에서 API 키 등록이 필요합니다.')
     try:
-        data = await ai_images.generate_image(payload.title, payload.cards[index].model_dump(), key)
-        return await asyncio.to_thread(assets.store, data, 'AI 생성 이미지.png', 'generated')
+        data = await ai_images.generate_image(ai_images.context(payload.model_dump()), payload.cards[index].model_dump(), key)
+        return await asyncio.to_thread(ai_images.store_illustration, data, 'AI 생성 이미지.png')
     except (ValueError, httpx.HTTPError) as exc:
         raise HTTPException(422, str(exc) or '이미지 생성 연결 실패')
