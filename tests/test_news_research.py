@@ -23,6 +23,7 @@ def client(tmp_path,monkeypatch):
     monkeypatch.setenv('MEDIALOG_PRESETS','0')
     monkeypatch.setenv('MEDIALOG_ORIGINALS','0')
     monkeypatch.delenv('OPENAI_API_KEY',raising=False)
+    monkeypatch.setattr(article_text,'fetch_page',AsyncMock(side_effect=ValueError('offline')))
     monkeypatch.setattr(rss,'validate_public_url',AsyncMock(side_effect=lambda url:rss.canonical_url(url)))
     news_research.jobs.clear();ai_images.jobs.clear()
     with TestClient(app) as result:yield result

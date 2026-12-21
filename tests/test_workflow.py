@@ -545,7 +545,7 @@ def test_ai_config_and_three_backgrounds(client,monkeypatch):
     import asyncio
     from app import ai_images
     monkeypatch.delenv('OPENAI_API_KEY',raising=False)
-    assert client.put('/api/ai/settings',json={'enabled':True}).status_code==422
+    assert client.put('/api/ai/settings',json={'enabled':True}).status_code==200
     result=client.put('/api/ai/settings',json={'key':'test-private-key','enabled':False})
     assert result.json()=={'configured':True,'enabled':False,'research_enabled':False}
     assert 'test-private-key' not in client.get('/api/ai/settings').text
@@ -724,6 +724,8 @@ def test_editor_typography_persists_and_changes_actual_png(client, monkeypatch):
 
 
 def test_breaking_draft_does_not_auto_select_cropped_rss_photo(client,monkeypatch):
+    from app import ai_images
+    ai_images.save_config('', False)
     from app.presets import breaking_template
     aid=seeded_article(client,monkeypatch)
     asset=client.post('/api/assets?name=photo.png',content=image_bytes()).json()
@@ -783,7 +785,7 @@ def test_auto_background_default_and_opt_out(client, monkeypatch):
     monkeypatch.delenv('OPENAI_API_KEY', raising=False)
     url = '/api/ai/settings'
     assert client.get(url).json()['enabled'] is True
-    assert not ai_images.start(1, automatic=True)
+    assert not ai_images.config()['key']
     assert client.put(url, json={'key': 'test-only'}).json()['enabled'] is True
     assert client.put(url, json={'enabled': False}).is_success
     assert client.get(url).json()['enabled'] is False
@@ -803,3 +805,54 @@ def test_photo_edit_requests_watermark_cleanup(monkeypatch):
     prompt = post.await_args.kwargs['data']['prompt']
     assert 'Remove only clearly overlaid watermarks' in prompt
     assert 'in-scene text' in prompt
+
+
+@pytest.mark.parametrize('key', ['', 'invalid-key'])
+def test_reopen_empty_issue_renders_original_without_ai(client, monkeypatch, key):
+    import time
+    from app import ai_images, article_text
+    from app.presets import install_defaults
+    monkeypatch.delenv('OPENAI_API_KEY', raising=False)
+    aid = seeded_article(client, monkeypatch)
+    install_defaults()
+    ai_images.save_config('', False)
+    project = client.post('/api/issues/open', json={'article_ids':[aid]}).json()
+    assert not project['cards'][0]['image_id']
+    ai_images.save_config(key, True)
+    monkeypatch.setattr(article_text, 'preview_image', AsyncMock(return_value='https://news.example.com/photo.jpg'))
+    monkeypatch.setattr(rss, 'fetch_image', AsyncMock(return_value=image_bytes()))
+    monkeypatch.setattr(ai_images, 'edit_photo', AsyncMock(side_effect=ValueError('failed')))
+    url = f"/api/projects/{project['id']}"
+    before = client.get(url+'/cards/0.png').content
+    assert client.post('/api/issues/open', json={'article_ids':[aid]}).json()['id'] == project['id']
+    for _ in range(100):
+        job = client.get(url+'/ai-backgrounds').json()
+        if job['status'] != 'running':
+            break
+        time.sleep(.02)
+    assert job['status'] == 'done' and job['completed'] == 3
+    assert all(c['image_id'] and not c['ai_background'] for c in client.get(url).json()['cards'])
+    after = client.get(url+'/cards/0.png').content
+    assert Image.open(io.BytesIO(before)).getpixel((10,10)) != Image.open(io.BytesIO(after)).getpixel((10,10))
+
+
+def test_unsaved_preview_and_illustration(client, monkeypatch):
+    from app import ai_images
+    from app.presets import breaking_template
+    ai_images.save_config('test', False)
+    aid = seeded_article(client, monkeypatch)
+    template = breaking_template()
+    draft = client.post('/api/projects', json={'article_ids':[aid],
+        'design':template.design.model_dump(),'outline':[item.model_dump() for item in template.outline]}).json()
+    draft['cards'][0].update(body='표지 수정',font_size=64,text_top=410)
+    first = client.post('/api/preview/0', json=draft)
+    draft['cards'][0]['text_offset'] = 110
+    moved = client.post('/api/preview/0', json=draft)
+    assert first.is_success and moved.is_success and first.content != moved.content
+    url = f"/api/projects/{draft['id']}"
+    assert client.get(url).json()['cards'][0]['body'] != '표지 수정'
+    monkeypatch.setattr(ai_images,'generate_image',AsyncMock(return_value=image_bytes()))
+    asset = client.post('/api/illustration/0',json=draft).json()
+    assert asset['ai_kind'] == 'generated'
+    assert client.put(url,json=draft).is_success
+    assert client.get(url+'/cards/0.png').content == moved.content

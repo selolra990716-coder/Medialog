@@ -21,7 +21,7 @@ function toast(message, error = false) {
 }
 async function api(path, options = {}) {
   let response;
-  try {response = await fetch(path, {signal: AbortSignal.timeout((path==='/api/collect'||path.includes('analyze-original'))?120000:30000), headers: {'Content-Type': 'application/json'}, ...options});}
+  try {response = await fetch(path, {signal: AbortSignal.timeout((path.includes('/illustration/')?210000:path==='/api/collect'||path.includes('analyze-original'))?120000:30000), headers: {'Content-Type': 'application/json'}, ...options});}
   catch(error) {throw new Error(error.name==='TimeoutError'?'응답이 지연되고 있습니다. 잠시 후 다시 확인하세요.':'서버에 연결할 수 없습니다. 실행 창이 열려 있는지 확인하세요.');}
   if (!response.ok) {
     let data;
@@ -104,9 +104,12 @@ async function loadProjects() {
 async function openEditor(project) {
   await showView('editor');
   state.project = project;
+  state.initialCards=structuredClone(project.cards);
+  state.initialCaption=project.caption;
   state.card = 0;
   state.dirty = false;
   $('#project-title').value = project.title;
+  $('#photo-query').value=project.title;$('#photo-list').replaceChildren();$('#photo-message').textContent='';
   $('#caption').value = project.caption;
   $('#accent').value = project.accent;
   $('#reviewed').checked = project.reviewed;
@@ -133,14 +136,18 @@ function applyCard() {
   card.line_height=$('#card-line-height').value ? Number($('#card-line-height').value) : null;
   card.layout = $('#card-layout').value || null;
   const imageId=$('#card-image').value || null;
-  if(card.image_id!==imageId) card.ai_background=card.ai_edited=false;
+  if(card.image_id!==imageId) {
+    card.ai_background=!!state.assets[imageId]?.ai_kind;
+    card.ai_edited=state.assets[imageId]?.ai_kind==='edited';
+  }
   card.image_id=imageId;
   card.source_ids = [...document.querySelectorAll('[data-source]:checked')].map(input => Number(input.dataset.source));
 }
 function markDirty(unreview = true) {
   state.dirty = true;
   if (unreview) $('#reviewed').checked = false;
-  $('#preview-state').textContent = '저장하지 않은 변경 사항이 있습니다. 변경 저장을 누르면 미리보기가 갱신됩니다.';
+  $('#preview-state').textContent = '미리보기 갱신 중 · 아직 저장되지 않았습니다.';
+  refreshPreview();
 }
 function showCard() {
   const card = state.project.cards[state.card];
@@ -152,6 +159,7 @@ function showCard() {
   $('#card-font').value=card.font_style || 'bold';
   $('#card-font-size').value=card.font_size ?? '';
   $('#card-align').value=card.text_align || '';
+  $('#card-offset').value=card.text_offset || 0;
   $('#card-top').value=card.text_top ?? '';
   $('#card-line-height').value=card.line_height ?? '';
   $('#card-layout').value = card.layout || '';
@@ -162,8 +170,37 @@ function showCard() {
   refreshPreview();
 }
 $('#preview').onerror=()=>{$('#preview-state').textContent='이미지를 만들지 못했습니다. 문구 길이와 첨부 파일을 확인하고 다시 저장하세요.';};
+let previewTimer, previewVersion=0, previewUrl;
+function editorPayload() {
+  applyCard();
+  return {...state.project, design:{...state.project.design, references:normalizedReferences(state.project.design.references)},
+    title:$('#project-title').value, caption:$('#caption').value, accent:$('#accent').value, reviewed:$('#reviewed').checked};
+}
 function refreshPreview() {
-  $('#preview').src = `/api/projects/${state.project.id}/cards/${state.card}.png?v=${Date.now()}`;
+  clearTimeout(previewTimer);
+  const version=++previewVersion;
+  const imageId=$('#card-image').value;
+  $('#download-photo').classList.toggle('hidden',!imageId);
+  $('#download-photo').href=imageId ? `/api/assets/${imageId}.png` : '';
+  $('#preview').classList.toggle('movable',($('#card-layout').value||state.project.design.layout)==='breaking');
+  if(!state.dirty) {
+    $('#preview').src = `/api/projects/${state.project.id}/cards/${state.card}.png?v=${Date.now()}`;
+    return;
+  }
+  previewTimer=setTimeout(async()=>{
+    try {
+      const response=await fetch('/api/preview/'+state.card,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(editorPayload())});
+      if(!response.ok) {
+        const detail=(await response.json()).detail;
+        throw new Error(typeof detail==='string'?detail:'문구와 글자 크기, 위치 범위를 확인하세요.');
+      }
+      const blob=await response.blob();
+      if(version!==previewVersion)return;
+      if(previewUrl)URL.revokeObjectURL(previewUrl);
+      $('#preview').src=previewUrl=URL.createObjectURL(blob);
+      $('#preview-state').textContent='편집 미리보기 · 변경 저장을 눌러주세요.';
+    } catch(error){if(version===previewVersion)$('#preview-state').textContent=error.message;}
+  },220);
 }
 async function saveProject() {
   if (state.uploads) throw new Error('이미지 첨부가 끝난 뒤 저장해 주세요.');
@@ -171,6 +208,7 @@ async function saveProject() {
   state.project.design.accent = $('#accent').value;
   const payload = {...state.project, design: {...state.project.design, references: normalizedReferences(state.project.design.references)}, title:$('#project-title').value, caption:$('#caption').value, accent:$('#accent').value, reviewed:$('#reviewed').checked};
   state.project = await api(`/api/projects/${state.project.id}`, {method:'PUT', body:JSON.stringify(payload)});
+  state.initialCards=structuredClone(state.project.cards);state.initialCaption=state.project.caption;
   state.dirty = false;
   renderDesigner('editor', state.project.design);
   $('#preview-state').textContent = '미리보기는 저장된 문구를 표시합니다.';
@@ -225,19 +263,29 @@ async function monitorResearch(id) {
     if(state.project?.id!==id || state.view!=='editor') return;
     $('#research-progress').textContent=job.status==='running'?'AI가 기사를 재검색하고 본문 근거를 확인하는 중입니다.':(job.error||'');
     if(job.status==='running') {
-      $('.editor-panel').inert=true;$('#save').disabled=true;$('#export').disabled=true;
+      $('#save').disabled=true;$('#export').disabled=true;
       researchTimer=setTimeout(()=>monitorResearch(id),3000);
     } else if(job.status==='done' && state.project.generation_mode!=='web-researched') {
       const selected=state.card;
       const latest=await api(`/api/projects/${id}`);
       if(state.project?.id!==id || state.view!=='editor') return;
-      state.project=latest;state.dirty=false;state.card=selected;
+      if(state.dirty){
+        applyCard();
+        latest.cards.forEach((card,i)=>{
+          for(const [field,value] of Object.entries(state.project.cards[i])){
+            if(JSON.stringify(value)!==JSON.stringify(state.initialCards[i]?.[field]))card[field]=value;
+          }
+        });
+        latest.design=state.project.design;
+        if($('#caption').value!==state.initialCaption)latest.caption=$('#caption').value;
+      }
+      state.project=latest;state.card=selected;
       $('#caption').value=latest.caption;$('#reviewed').checked=false;$('#draft-warning').textContent=latest.warning;
       $('#source-links').innerHTML='<p class="muted">원문 확인</p>'+latest.sources.map(source=>`<a href="${escapeHTML(source.url)}" target="_blank" rel="noopener">↗ ${escapeHTML(source.publisher)} · ${escapeHTML(source.title)}</a>`).join('');
       renderResearchEvidence(latest);showCard();unlockResearch();
       $('#research-progress').textContent=`기사 ${job.source_count}개에 근거해 본문을 작성했습니다.`;
       monitorBackgrounds(id);
-    } else {unlockResearch();if(job.status==='done') $('#research-progress').textContent=`기사 ${job.source_count}개에 근거해 본문을 작성했습니다.`;}
+    } else {unlockResearch();if(job.status==='error') monitorBackgrounds(id);if(job.status==='done') $('#research-progress').textContent=`기사 ${job.source_count}개에 근거해 본문을 작성했습니다.`;}
   } catch(error) {unlockResearch();$('#research-progress').textContent=error.message;}
 }
 $('#research-news').onclick=()=>busy($('#research-news'),async()=>{
@@ -250,17 +298,22 @@ async function monitorBackgrounds(id) {
   if(state.project?.id!==id || state.view!=='editor') return;
   try {
     const job=await api(`/api/projects/${id}/ai-backgrounds`);
-    $('#ai-progress').textContent=job.status==='running'?`AI 배경 생성 중 · ${job.completed}장 완료`:(job.error||'');
-    if(job.status==='running') backgroundTimer=setTimeout(()=>monitorBackgrounds(id),3000);
+    $('#ai-progress').textContent=job.status==='running'?`기사 사진 불러오기 · ${job.completed}장 적용`:(job.error||'');
+    if(state.project?.id!==id || state.view!=='editor') return;
+    if(job.status==='running') {
+      if(job.completed) refreshPreview();
+      backgroundTimer=setTimeout(()=>monitorBackgrounds(id),1200);
+    }
     else if(job.status==='done' || (job.status==='error' && job.completed)) {
       const latest=await api(`/api/projects/${id}`);
+      if(state.project?.id!==id || state.view!=='editor') return;
       applyCard();
       state.project.design.image_ids=[...new Set([...state.project.design.image_ids,...latest.design.image_ids])];
-      state.project.cards.forEach((card,index)=>{card.image_id=latest.cards[index].image_id;card.ai_background=latest.cards[index].ai_background;card.ai_edited=!!latest.cards[index].ai_edited;});
+      state.project.cards.forEach((card,index)=>{if(state.dirty && card.image_id!==state.initialCards[index]?.image_id)return;card.image_id=latest.cards[index].image_id;card.ai_background=latest.cards[index].ai_background;card.ai_edited=!!latest.cards[index].ai_edited;});
       await loadAssetNames(state.project.design);renderDesigner('editor',state.project.design);
       $('#reviewed').checked=false;$('#card-image').innerHTML='<option value="">이미지 없음</option>'+state.project.design.image_ids.map(asset=>`<option value="${asset}">${escapeHTML(state.assets[asset]?.name||'배경')}</option>`).join('');
       $('#card-image').value=state.project.cards[state.card].image_id||'';refreshPreview();
-      $('#ai-progress').textContent=job.error || `AI 배경 ${job.completed}장 적용 완료`;
+      $('#ai-progress').textContent=job.error || job.notice || `배경 ${job.completed}장 적용 완료`;
     }
   } catch(error) {$('#ai-progress').textContent=error.message;}
 }
@@ -535,7 +588,7 @@ $('#library-upload').onchange=async event=>{
   } catch(error) {toast(error.message,true);} finally {state.uploads--;input.disabled=false;input.value='';}
 };
 
-['#card-font','#card-font-size','#card-align','#card-top','#card-line-height'].forEach(selector=>$(selector).oninput=()=>markDirty());
+['#card-offset','#card-font','#card-font-size','#card-align','#card-top','#card-line-height'].forEach(selector=>$(selector).oninput=()=>markDirty());
 for(const kind of ['logo','badge']) {
   $(`#upload-${kind}`).onchange=async event=>{
     const file=event.target.files[0]; if(!file || !state.project) return;
@@ -567,3 +620,92 @@ $('#upload-card-photo').onchange=async event=>{
   finally {state.uploads--;event.target.disabled=false;event.target.value='';}
 };
 $('#clear-card-photo').onclick=()=>{applyCard();state.project.cards[state.card].image_id=null;state.project.cards[state.card].ai_background=state.project.cards[state.card].ai_edited=false;markDirty();showCard();};
+
+const canvasPreview=$('#preview');
+let dragOrigin;
+canvasPreview.onpointerdown=e=>{
+  if(!canvasPreview.classList.contains('movable'))return;
+  canvasPreview.setPointerCapture(e.pointerId);
+  dragOrigin={x:e.clientX,y:e.clientY,left:Number($('#card-offset').value),
+    top:Number($('#card-top').value)||(state.card===0?320:240)};
+};
+canvasPreview.onpointermove=e=>{
+  if(!dragOrigin || !canvasPreview.hasPointerCapture(e.pointerId))return;
+  const scale=1080/canvasPreview.clientWidth;
+  $('#card-offset').value=Math.max(-500,Math.min(500,Math.round(dragOrigin.left+(e.clientX-dragOrigin.x)*scale)));
+  $('#card-top').value=Math.max(80,Math.min(950,Math.round(dragOrigin.top+(e.clientY-dragOrigin.y)*scale)));
+  markDirty();
+};
+canvasPreview.onlostpointercapture=()=>{dragOrigin=null;};
+
+async function chooseBackground(create){
+  const project=state.project,index=state.card;
+  if(project.design.image_ids.length>=10)throw new Error('참고 이미지에서 사용하지 않는 사진을 해제하세요.');
+  state.uploads++;
+  try {
+    const asset=await create(index);
+    state.assets[asset.id]=asset;
+    if(state.project!==project)return;
+    applyCard();
+    project.design.image_ids.push(asset.id);
+    Object.assign(project.cards[index],{image_id:asset.id,ai_background:!!asset.ai_kind,ai_edited:false});
+    renderDesigner('editor',project.design);showCard();markDirty();
+    toast('배경을 적용했습니다. 변경 저장을 눌러주세요.');
+  } finally {state.uploads--;}
+}
+$('#draw-photo').onclick=()=>busy($('#draw-photo'),async()=>{
+  $('#photo-message').textContent='제목과 문구로 AI 그림을 만드는 중입니다.';
+  try {
+    await chooseBackground(index=>api('/api/illustration/'+index,{method:'POST',body:JSON.stringify(editorPayload())}));
+  } finally {$('#photo-message').textContent='';}
+});
+async function searchPhotoBlob(url){
+  const response=await fetch(url,{signal:AbortSignal.timeout(15000)});
+  if(!response.ok)throw new Error('사진을 받을 수 없습니다. 다른 사진을 선택하세요.');
+  return response.blob();
+}
+$('#find-photo').onclick=()=>busy($('#find-photo'),async()=>{
+  const query=$('#photo-query').value.trim();
+  if(!query)throw new Error('제목이나 검색어를 입력하세요.');
+  const message=$('#photo-message'),list=$('#photo-list');
+  list.replaceChildren();message.textContent='위키미디어 공용에서 사진을 찾는 중입니다.';
+  try {
+    const params=new URLSearchParams({origin:'*',action:'query',format:'json',generator:'search',
+      gsrnamespace:'6',gsrsearch:query+' filetype:bitmap',gsrlimit:'8',prop:'imageinfo',iiprop:'url',iiurlwidth:'1280'});
+    async function findImages(){
+      const response=await fetch('https://commons.wikimedia.org/w/api.php?'+params,{signal:AbortSignal.timeout(15000)});
+      if(!response.ok)throw new Error();
+      const data=await response.json();
+      if(data.error)throw new Error();
+      return data;
+    }
+    let data=await findImages();
+    if(!data.query?.pages && query.includes(' ')){
+      const terms=query.match(/[가-힣a-zA-Z0-9]{2,}/g)||[];
+      params.set('gsrsearch',terms.slice(0,2).join(' ')+' filetype:bitmap');
+      if(terms.length)data=await findImages();
+    }
+    if(query!==$('#photo-query').value.trim())return;
+    for(const page of Object.values(data.query?.pages||{})){
+      const info=page.imageinfo?.[0],url=info?.thumburl||info?.url;
+      if(!url?.startsWith('https://upload.wikimedia.org/')||!info.descriptionurl?.startsWith('https://commons.wikimedia.org/'))continue;
+      const tile=document.createElement('div'),img=document.createElement('img'),source=document.createElement('a');
+      img.src=url;img.alt=page.title;img.loading='lazy';
+      source.href=info.descriptionurl;source.target='_blank';source.rel='noopener';source.textContent='출처·이용 조건';
+      const use=document.createElement('button'),download=document.createElement('button');
+      use.type=download.type='button';use.className=download.className='secondary';
+      use.textContent='적용';download.textContent='다운로드';
+      use.onclick=()=>busy(use,()=>chooseBackground(async()=>{
+        const blob=await searchPhotoBlob(url);
+        return api('/api/assets?name='+encodeURIComponent(page.title),{method:'POST',headers:{'Content-Type':blob.type},body:blob});
+      }));
+      download.onclick=()=>busy(download,async()=>{
+        const link=document.createElement('a');
+        link.href=URL.createObjectURL(await searchPhotoBlob(url));link.download=page.title.slice(5);
+        link.click();setTimeout(()=>URL.revokeObjectURL(link.href),30000);
+      });
+      tile.append(img,source,use,download);list.append(tile);
+    }
+    message.textContent=list.children.length?'자료 사진입니다. 기사와의 관련성 및 이용 조건을 확인하세요.':'검색 결과가 없습니다. 핵심 단어로 줄여 검색하거나 AI로 그리기를 선택하세요.';
+  } catch {message.textContent='위키미디어 검색에 연결하지 못했습니다. 사진 업로드 또는 AI로 그리기를 이용하세요.';}
+});

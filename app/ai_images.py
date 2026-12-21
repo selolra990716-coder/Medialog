@@ -26,7 +26,7 @@ def save_config(key, enabled, research_enabled=False):
         saved['key'] = key
     saved['enabled'] = enabled
     saved['research_enabled'] = research_enabled
-    if (enabled or research_enabled) and not saved['key']:
+    if research_enabled and not saved['key']:
         raise ValueError('먼저 OpenAI API 키를 입력하세요.')
     path = db.db_path().parent / 'ai-config.json'
     path.parent.mkdir(parents=True,exist_ok=True)
@@ -100,7 +100,7 @@ async def edit_photo(photo, key):
 
 def start(project_id, automatic=False):
     settings = config()
-    if not settings['key'] or (automatic and not settings['enabled']):
+    if automatic and not settings['enabled']:
         return False
     if jobs.get(project_id,{}).get('status') == 'running':
         return True
@@ -116,51 +116,81 @@ async def run(project_id, key):
             row = conn.execute('SELECT payload FROM projects WHERE id=?',(project_id,)).fetchone()
         project = json.loads(row['payload'])
         pending = [(i,card) for i,card in enumerate(project['cards']) if not card.get('image_id')]
-        if len(project['design']['image_ids']) + len(pending) > 10:
-            raise ValueError('첨부 이미지가 많습니다. 사용하지 않는 이미지를 해제한 뒤 생성하세요.')
         with db.connect() as conn:
             sources = {source['article_id']: conn.execute(
                 'SELECT url,image_url FROM articles WHERE id=?', (source['article_id'],)
             ).fetchone() for source in project['sources']}
+        job = jobs[project_id]
         cache = {}
+        originals = {}
+        missing = []
         for index, card in pending:
             preferred = [i for i in card['source_ids'] if i in sources]
             candidates = list(dict.fromkeys(preferred + list(sources)))
-            asset = None
             for source_id in candidates[:3]:
                 if source_id not in cache:
                     row = sources[source_id]
                     photo = await article_photo(row) if row else None
                     cache[source_id] = None
                     if photo:
-                        data = await edit_photo(photo, key)
-                        cache[source_id] = await asyncio.to_thread(
-                            assets.store, data, f'AI 보정 이미지 기사 {source_id}.png', 'edited')
+                        asset = await asyncio.to_thread(assets.store, photo, f'기사 원본 {source_id}.png')
+                        cache[source_id] = asset
+                        originals[asset['id']] = (source_id, photo)
                 asset = cache[source_id]
                 if asset:
+                    attach(project_id, index, asset)
+                    job['completed'] += 1
                     break
-            edited = bool(asset)
-            if not edited:
+            else:
+                missing.append((index, card))
+        if not key:
+            if missing:
+                raise ValueError('기사 사진을 불러오지 못했습니다. 원문 접근과 사진 유무를 확인하거나 직접 사진을 올려주세요.')
+            job['notice'] = '기사 원본 적용 완료 · API 키가 없어 AI 보정은 생략했습니다.'
+        else:
+            for original_id, (source_id, photo) in originals.items():
+                try:
+                    data = await edit_photo(photo, key)
+                    edited = await asyncio.to_thread(
+                        assets.store, data, f'AI 보정 이미지 기사 {source_id}.png', 'edited')
+                    attach(project_id, None, edited, original_id)
+                except (ValueError, OSError, httpx.HTTPError):
+                    job['notice'] = 'AI 보정 실패 · 기사 원본을 유지했습니다. API 설정을 확인하세요.'
+            for index, card in missing:
                 data = await generate_image(project['title'], card, key)
                 asset = await asyncio.to_thread(assets.store, data, f'AI 배경 {index+1:02d}.png', 'generated')
-            with db.connect() as conn:
-                row = conn.execute('SELECT payload FROM projects WHERE id=?',(project_id,)).fetchone()
-                if not row:
-                    raise ValueError('제작물이 삭제되어 생성을 중단했습니다.')
-                latest = json.loads(row['payload'])
-                if asset['id'] not in latest['design']['image_ids']:
-                    latest['design']['image_ids'].append(asset['id'])
-                if not latest['cards'][index].get('image_id'):
-                    latest['cards'][index]['image_id'] = asset['id']
-                    latest['cards'][index]['ai_background'] = True
-                    latest['cards'][index]['ai_edited'] = edited
-                latest['reviewed'] = False
-                conn.execute('UPDATE projects SET payload=?,updated_at=? WHERE id=?',(json.dumps(latest,ensure_ascii=False),rss.utcnow(),project_id))
-            jobs[project_id]['completed'] += 1
-        jobs[project_id]['status'] = 'done'
+                attach(project_id, index, asset)
+                job['completed'] += 1
+        job['status'] = 'done'
     except asyncio.CancelledError:
         jobs[project_id].update(status='error',error='프로그램 종료로 이미지 생성이 중단되었습니다.')
         raise
     except Exception as exc:
         message = str(exc) if isinstance(exc,ValueError) else '이미지 생성 연결에 실패했습니다. 네트워크와 API 설정을 확인하세요.'
         jobs[project_id].update(status='error',error=message)
+
+
+def attach(project_id, index, asset, original_id=None):
+    with db.connect() as conn:
+        conn.execute('BEGIN IMMEDIATE')
+        row = conn.execute('SELECT payload FROM projects WHERE id=?', (project_id,)).fetchone()
+        if not row:
+            raise ValueError('제작물이 삭제되었습니다.')
+        project = json.loads(row['payload'])
+        ids = project['design']['image_ids']
+        cards = [card for i, card in enumerate(project['cards'])
+                 if (index is None or i == index) and card.get('image_id') == original_id]
+        if not cards:
+            return
+        if original_id:
+            ids[ids.index(original_id)] = asset['id']
+        elif asset['id'] not in ids:
+            if len(ids) >= 10:
+                raise ValueError('사용하지 않는 첨부 이미지를 해제하세요.')
+            ids.append(asset['id'])
+        for card in cards:
+            card.update(image_id=asset['id'], ai_background=bool(asset['ai_kind']),
+                        ai_edited=asset['ai_kind'] == 'edited')
+        project['reviewed'] = False
+        conn.execute('UPDATE projects SET payload=?,updated_at=? WHERE id=?',
+                     (json.dumps(project, ensure_ascii=False), rss.utcnow(), project_id))

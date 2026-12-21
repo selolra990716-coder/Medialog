@@ -133,6 +133,7 @@ class Card(BaseModel):
     font_style: Literal['bold', 'regular'] = 'bold'
     font_size: int | None = Field(default=None, ge=20, le=150)
     text_align: Literal['center', 'left', 'right'] | None = None
+    text_offset: int = Field(default=0, ge=-500, le=500)
     text_top: int | None = Field(default=None, ge=80, le=950)
     line_height: float | None = Field(default=None, ge=1.1, le=2.2)
 
@@ -355,6 +356,9 @@ async def open_issue(payload: IssueSelection):
         for article_id in ids:
             conn.execute('INSERT INTO issue_projects(article_id,project_id) VALUES(?,?) ON CONFLICT(article_id) DO UPDATE SET project_id=excluded.project_id',
                          (article_id, project_id))
+    if not created and not project['reviewed'] and not any(c.get('image_id') for c in project['cards']):
+        if news_research.jobs.get(project_id, {}).get('status') != 'running':
+            ai_images.start(project_id, automatic=True)
     if created and not news_research.start(project_id,automatic=True):
         ai_images.start(project_id,automatic=True)
     return project
@@ -450,8 +454,7 @@ def save_ai_settings(payload: AIConfigInput):
 async def generate_backgrounds(project_id: int):
     ensure_editable(project_id)
     read_project(project_id)
-    if not ai_images.start(project_id):
-        raise HTTPException(422,'환경설정에서 OpenAI API 키를 입력하세요.')
+    ai_images.start(project_id)
     return {'status':'running'}
 
 
@@ -639,3 +642,27 @@ def delete_asset(asset_id: str):
         except OSError:
             raise HTTPException(503, '이미지 파일을 삭제할 수 없습니다. 폴더 권한을 확인하세요.')
         conn.execute('DELETE FROM assets WHERE id=?', (asset_id,))
+
+
+@app.post('/api/preview/{index}')
+def preview_card(index: int, payload: Project):
+    if not 0 <= index < len(payload.cards):
+        raise HTTPException(404, '카드를 찾을 수 없습니다.')
+    try:
+        return Response(render_card(payload.model_dump(), index), media_type='image/png')
+    except ValueError as exc:
+        raise HTTPException(422, str(exc))
+
+
+@app.post('/api/illustration/{index}')
+async def illustration(index: int, payload: Project):
+    if not 0 <= index < len(payload.cards):
+        raise HTTPException(404, '카드를 찾을 수 없습니다.')
+    key = ai_images.config()['key']
+    if not key:
+        raise HTTPException(422, 'AI 그림 생성에는 환경설정에서 API 키 등록이 필요합니다.')
+    try:
+        data = await ai_images.generate_image(payload.title, payload.cards[index].model_dump(), key)
+        return await asyncio.to_thread(assets.store, data, 'AI 생성 이미지.png', 'generated')
+    except (ValueError, httpx.HTTPError) as exc:
+        raise HTTPException(422, str(exc) or '이미지 생성 연결 실패')

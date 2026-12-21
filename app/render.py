@@ -74,7 +74,7 @@ def bold_font(size):
 
 
 def fit_cover(text, draw):
-    text=' '.join(text.split())
+    text=text.strip()
     face = bold_font(112)
     lines = wrap(text, draw, face, 930)
     if len(lines) <= 2:
@@ -133,7 +133,11 @@ def render_breaking(project, index):
     max_size = 112 if cover else 48
     paragraphs = [body] if cover else body.split('\n\n')
     if cover:
-        face,lines,spacing=fit_cover(body,draw)
+        if card.get('font_size'):
+            face = bold_font(card['font_size'])
+            lines, spacing = [], 0
+        else:
+            face,lines,spacing=fit_cover(body,draw)
         blocks=[lines];total_height=len(lines)*spacing;gap=0
     for size in ([] if cover else range(max_size,19,-2)):
         face = bold_font(size) if cover else font(size)
@@ -150,6 +154,9 @@ def render_breaking(project, index):
         face = bold_font(size) if card.get('font_style', 'bold') == 'bold' else font(size)
         blocks = [wrap(paragraph, draw, face, 930 if cover else 880) for paragraph in paragraphs]
         spacing = int(size * (card.get('line_height') or (1.38 if cover else 1.65)))
+    elif card.get('font_style') == 'bold' and not cover:
+        face = bold_font(face.size)
+        blocks = [wrap(paragraph, draw, face, 880) for paragraph in paragraphs]
     elif card.get('font_style') == 'regular' and cover:
         face = font(face.size)
         blocks = [wrap(body, draw, face, 930)]
@@ -164,6 +171,7 @@ def render_breaking(project, index):
             left, upper, right, _ = draw.textbbox((0, 0), line, font=face)
             x = ((1080 - (right-left))/2-left if alignment == 'center' else
                  (980-right if alignment == 'right' else 100-left))
+            x = max(12-left, min(1068-right, x + card.get('text_offset', 0)))
             if cover:
                 baseline = y-upper
                 draw.text((x + 3, baseline + 5), line, font=face, fill='#000000', stroke_width=3)

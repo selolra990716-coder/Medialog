@@ -160,3 +160,4 @@ async def run(project_id,key):
     except Exception as exc:
         message=str(exc) if isinstance(exc,ValueError) else 'AI 뉴스 검색에 실패했습니다. 네트워크와 설정을 확인하세요.'
         jobs[project_id].update(status='error',error=message)
+        ai_images.start(project_id, automatic=True)
