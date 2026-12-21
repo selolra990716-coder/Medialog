@@ -17,7 +17,7 @@ def config():
         saved = json.loads(path.read_text()) if path.exists() else {}
     except (ValueError, OSError):
         saved = {}
-    return {'key':os.getenv('OPENAI_API_KEY') or saved.get('key',''), 'enabled':saved.get('enabled',False),'research_enabled':saved.get('research_enabled',False)}
+    return {'key':os.getenv('OPENAI_API_KEY') or saved.get('key',''), 'enabled':saved.get('enabled',True),'research_enabled':saved.get('research_enabled',False)}
 
 
 def save_config(key, enabled, research_enabled=False):
@@ -85,8 +85,10 @@ async def article_photo(row):
 
 async def edit_photo(photo, key):
     prompt = ('Gently correct exposure, white balance and contrast of this news photograph. '
-              'Preserve the entire photograph, all identities, expressions, objects, text and watermarks. '
-              'Do not add or remove details. Use blurred padding to fit a portrait canvas without cropping.')
+              'Remove only clearly overlaid watermarks, if present. Restore only the covered pixels '
+              'using adjacent texture. Leave ambiguous marks and obscured faces intact. '
+              'Preserve identities, expressions, objects, signs, clothing logos and all in-scene text. '
+              'Do not otherwise alter details. Use blurred padding to fit a portrait canvas without cropping.')
     async with httpx.AsyncClient(timeout=180) as client:
         response = await client.post('https://api.openai.com/v1/images/edits',
             headers={'Authorization': f'Bearer {key}'},

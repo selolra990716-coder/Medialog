@@ -776,3 +776,30 @@ def test_article_photo_edit_and_reuse(client, monkeypatch):
     assert render_card(result, 0)
     third.update(image_id=first['image_id'], ai_edited=False, ai_background=False)
     assert client.put(url, json=result).json()['cards'][2]['ai_edited']
+
+
+def test_auto_background_default_and_opt_out(client, monkeypatch):
+    from app import ai_images
+    monkeypatch.delenv('OPENAI_API_KEY', raising=False)
+    url = '/api/ai/settings'
+    assert client.get(url).json()['enabled'] is True
+    assert not ai_images.start(1, automatic=True)
+    assert client.put(url, json={'key': 'test-only'}).json()['enabled'] is True
+    assert client.put(url, json={'enabled': False}).is_success
+    assert client.get(url).json()['enabled'] is False
+    assert not ai_images.start(1, automatic=True)
+
+
+def test_photo_edit_requests_watermark_cleanup(monkeypatch):
+    import asyncio
+    import base64
+    import httpx
+    from app import ai_images
+    photo = image_bytes()
+    response = httpx.Response(200, json={'data': [{'b64_json': base64.b64encode(photo).decode()}]})
+    post = AsyncMock(return_value=response)
+    monkeypatch.setattr(httpx.AsyncClient, 'post', post)
+    assert asyncio.run(ai_images.edit_photo(photo, 'fake')) == photo
+    prompt = post.await_args.kwargs['data']['prompt']
+    assert 'Remove only clearly overlaid watermarks' in prompt
+    assert 'in-scene text' in prompt

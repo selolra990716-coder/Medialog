@@ -427,7 +427,7 @@ def research_status(project_id:int):
 
 class AIConfigInput(BaseModel):
     key: str = Field(default='',max_length=300)
-    enabled: bool = False
+    enabled: bool = True
     research_enabled: bool = False
 
 
